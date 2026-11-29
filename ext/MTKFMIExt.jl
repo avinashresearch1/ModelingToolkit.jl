@@ -48,7 +48,8 @@ end
     @statuscheck FMI.fmiXFunction(...)
 
 Check the status an FMI.jl function returned, where `X` is `2` or `3`. On a failing status this
-frees the instance and errors, terminating it first unless the status is fatal.
+frees the instance and errors, terminating it first if the FMU's state allows it and the
+status is not fatal.
 
 Evaluates to whatever the wrapped call returned, so callers keep the extra outputs of functions
 like `FMI.fmi2CompletedIntegratorStep`. Those return their status as the first element of a
@@ -74,7 +75,7 @@ macro statuscheck(expr)
         if fmu_status_is_error($version, status, $(QuoteNode(fnname)))
             # a fatal status leaves the instance in a state where no further call is allowed
             if status != $fmiStatusFatal
-                $fmiTerminate(wrapper.instance)
+                $fmiTerminate(wrapper.instance; soft = true)
             end
             $fmiFreeInstance!(wrapper.instance)
             wrapper.instance = nothing
@@ -575,7 +576,8 @@ function get_instance_ME!(wrapper::FMI2InstanceWrapper, inputs, params, t)
     if wrapper.instance === nothing
         get_instance_common!(wrapper, inputs, params, t)
         @statuscheck FMI.fmi2ExitInitializationMode(wrapper.instance)
-        eventInfo = FMI.fmi2NewDiscreteStates(wrapper.instance)
+        eventInfo = FMI.fmi2EventInfo()
+        @statuscheck FMI.fmi2NewDiscreteStates!(wrapper.instance, eventInfo)
         @assert eventInfo.newDiscreteStatesNeeded == FMI.fmi2False
         # TODO: Support FMU events
         @statuscheck FMI.fmi2EnterContinuousTimeMode(wrapper.instance)
@@ -748,8 +750,17 @@ function get_instance_ME!(wrapper::FMI3InstanceWrapper, inputs, params, t)
         wrapper.instance = FMI.fmi3InstantiateModelExchange!(wrapper.fmu)::FMI.FMU3Instance
         get_instance_common!(wrapper, inputs, params, t)
         @statuscheck FMI.fmi3ExitInitializationMode(wrapper.instance)
-        eventInfo = FMI.fmi3UpdateDiscreteStates(wrapper.instance)
-        @assert eventInfo[1] == FMI.fmi2False
+        needs_update = Ref(FMI.fmi3True)
+        terminate_simulation = Ref(FMI.fmi3False)
+        nominals_changed = Ref(FMI.fmi3False)
+        values_changed = Ref(FMI.fmi3False)
+        next_event_time_defined = Ref(FMI.fmi3False)
+        next_event_time = Ref(zero(FMI.fmi3Float64))
+        @statuscheck FMI.fmi3UpdateDiscreteStates(
+            wrapper.instance, needs_update, terminate_simulation, nominals_changed,
+            values_changed, next_event_time_defined, next_event_time
+        )
+        @assert needs_update[] == FMI.fmi3False
         # TODO: Support FMU events
         @statuscheck FMI.fmi3EnterContinuousTimeMode(wrapper.instance)
     end
