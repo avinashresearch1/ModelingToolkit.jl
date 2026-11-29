@@ -224,6 +224,7 @@ inputs, parameters, and independent variable.
 - `reassemble_alg = nothing`: Forwarded to `mtkcompile` when `sys` is unscheduled.
   Supplying an algorithm requires the ModelingToolkit compiler. Use
   `ModelingToolkit.default_reassemble_algorithm` to configure the default algorithm.
+  Compiling a system with jumps and a non-`nothing` algorithm throws an `ArgumentError`.
   When `nothing`, compilation uses the active compiler's defaults.
 - `eval_expression::Bool = false`: Evaluate generated code in `eval_module` instead of
   returning a runtime-generated function.

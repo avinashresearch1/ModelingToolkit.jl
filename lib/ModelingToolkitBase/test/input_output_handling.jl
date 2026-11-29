@@ -3,6 +3,7 @@ using ModelingToolkitBase: get_namespace, has_var, inputs, outputs, is_bound, bo
     unbound_inputs, bound_outputs, unbound_outputs, isinput, isoutput,
     ExtraVariablesSystemException
 using NonlinearSolve
+using JumpProcesses: ConstantRateJump
 using SymbolicIndexingInterface: is_parameter
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 
@@ -512,6 +513,27 @@ end
             sys, [u]; reassemble_alg = :invalid
         )
     end
+end
+
+@testset "reassemble_alg with jumps" begin
+    @variables x(t) u(t) [input = true]
+    jump = ConstantRateJump(1.0, [x ~ Pre(x) + 1])
+    @named sys = System([D(x) ~ u - x], t; jumps = [jump])
+
+    expected_error = ArgumentError("`reassemble_alg` is unsupported for systems with jumps.")
+    algorithms = if @isdefined(ModelingToolkit)
+        (:invalid, ModelingToolkit.default_reassemble_algorithm(; inline_linear_sccs = true))
+    else
+        (:invalid,)
+    end
+    for reassemble_alg in algorithms
+        @test_throws expected_error mtkcompile(sys; inputs = [u], reassemble_alg)
+        @test_throws expected_error ModelingToolkitBase.generate_control_function(sys, [u]; reassemble_alg)
+    end
+
+    @test length(jumps(mtkcompile(sys; inputs = [u]))) == 1
+    (; f, io_sys) = ModelingToolkitBase.generate_control_function(sys, [u])
+    @test f[1]([0.5], [3.0], MTKParameters(io_sys, []), 0.0) ≈ [2.5]
 end
 
 @testset "With callable symbolic" begin
