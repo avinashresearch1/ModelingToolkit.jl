@@ -101,8 +101,9 @@ once — calling `mtkcompile` on an already-compiled system throws
 - `split = true`: Whether the compiled system uses the split parameter representation,
   which stores parameters in type-homogeneous buffers indexed by an `IndexCache`. Pass
   `false` to use a flat parameter vector instead.
-- `reassemble_alg = nothing`: Reassembly algorithm to use with the ModelingToolkit
-  compiler. Systems with jumps reject a non-`nothing` value with an `ArgumentError`.
+- `reassemble_alg`: Reassembly algorithm to use with the ModelingToolkit compiler.
+  Omit the keyword to use the active compiler's default. Systems with jumps reject
+  an explicit algorithm with an `ArgumentError`.
 - `homotopy = true`: Whether Modelica [`homotopy`](@ref)`(actual, simplified)` operators
   are kept for lowering to a continuation solve. Pass `false` to replace every such node
   by its `actual` branch before compilation: the generated code then contains only

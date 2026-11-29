@@ -4,6 +4,7 @@ using NonlinearSolve
 using Symbolics: value
 using CommonSolve: solve
 using SymbolicIndexingInterface
+using JumpProcesses: ConstantRateJump
 
 # Test reorder_unknowns
 # sys = ssrand(1,1,4);
@@ -150,6 +151,22 @@ lsys_m = (;
     C = _substituter(lsyss.C, cl), D = _substituter(lsyss.D, cl),
 )
 compare_matrices(lsys, lsys_m)
+
+@testset "Symbolic linearization of systems with jumps" begin
+    @variables state(t)
+    @parameters control rate
+    @poissonians dN(rate)
+    jump = ConstantRateJump(1.0, [state ~ Pre(state) + 1])
+    @named jump_sys = System([D(state) ~ control - state], t; jumps = [jump])
+    @named poisson_sys = System([D(state) ~ control - state + dN], t)
+
+    for sys in (jump_sys, poisson_sys)
+        matrices, _ = ModelingToolkit.linearize_symbolic(sys, [control], [state])
+        @test value.(matrices.A) == [-1;;]
+        @test value.(matrices.B) == [1;;]
+    end
+end
+
 ##
 using ModelingToolkitStandardLibrary.Blocks: LimPID
 k = 400

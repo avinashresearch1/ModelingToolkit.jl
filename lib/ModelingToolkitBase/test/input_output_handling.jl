@@ -516,7 +516,8 @@ end
 end
 
 @testset "reassemble_alg with jumps" begin
-    @variables x(t) u(t) [input = true]
+    @variables x(t)
+    @parameters u
     jump = ConstantRateJump(1.0, [x ~ Pre(x) + 1])
     @named sys = System([D(x) ~ u - x], t; jumps = [jump])
 
@@ -532,8 +533,9 @@ end
     end
 
     @test length(jumps(mtkcompile(sys; inputs = [u]))) == 1
-    (; f, io_sys) = ModelingToolkitBase.generate_control_function(sys, [u])
-    @test f[1]([0.5], [3.0], MTKParameters(io_sys, []), 0.0) ≈ [2.5]
+    (; f, dvs) = ModelingToolkitBase.generate_control_function(sys, [u])
+    @test isequal(dvs, [x])
+    @test f[1]([0.5], [3.0], [], 0.0) ≈ [2.5]
 end
 
 @testset "With callable symbolic" begin
