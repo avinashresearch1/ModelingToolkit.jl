@@ -2345,6 +2345,48 @@ end
     @test sol[phase_x][event_indices] == [1.0, 2.0, 2.0, 3.0]
     @test pairs == [(1.0, 1.0), (2.0, 2.0), (2.0, 2.0), (3.0, 3.0)]
 
+    @testset "saved-index replay requires matching phase metadata" begin
+        post = last(event_indices)
+        @test_throws ArgumentError ModelingToolkitBase.solution_index_parameter_values(sol[[post]], 1)
+        original = first(event_indices)
+        storage = ModelingToolkitBase.discrete_save_storage(sol)
+        positions = copy(only(storage.positions))
+        empty!(only(storage.positions))
+        try
+            @test_throws ArgumentError ModelingToolkitBase.solution_index_parameter_values(sol, original)
+        finally
+            append!(only(storage.positions), positions)
+        end
+    end
+
+    @testset "overlapping replays leave the saved parameter cache untouched" begin
+        p_getter = getp(sys, phase_p)
+        saved_parameters = parameter_values(get_parameter_timeseries_collection(sol))
+        saved_value = p_getter(saved_parameters)
+        pre_ready = Channel{Nothing}(1)
+        post_ready = Channel{Nothing}(1)
+        pre = @async begin
+            parameters = try
+                ModelingToolkitBase.solution_index_parameter_values(sol, first(event_indices))
+            finally
+                put!(pre_ready, nothing)
+            end
+            take!(post_ready)
+            p_getter(parameters)
+        end
+        post = @async begin
+            take!(pre_ready)
+            try
+                parameters = ModelingToolkitBase.solution_index_parameter_values(sol, last(event_indices))
+                p_getter(parameters)
+            finally
+                put!(post_ready, nothing)
+            end
+        end
+        @test (fetch(pre), fetch(post)) == (1.0, 3.0)
+        @test p_getter(saved_parameters) == saved_value
+    end
+
     @testset "initial-time preset affects" begin
         for t0 in (0.0, 0.5), save_start in (true, false)
             init_first = SymbolicDiscreteCallback(
@@ -2417,6 +2459,27 @@ end
                 for i in kept_indices
         ]
         @test kept_pairs == [(1.0, 1.0), (2.0, 2.0), (2.0, 2.0), (3.0, 3.0)]
+    end
+
+    @testset "retained discrete histories release the continuous timeline" begin
+        @noinline function retain_discretes!(histories, timelines, prob)
+            for _ in 1:10
+                s = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+                push!(histories, s.discretes)
+                push!(timelines, WeakRef(s.t))
+                s = nothing
+            end
+            return
+        end
+        prob = ODEProblem(sys, [], (0.0, 0.04))
+        histories = typeof(sol.discretes)[]
+        timelines = WeakRef[]
+        retain_discretes!(histories, timelines, prob)
+        solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+        GC.gc(true)
+        GC.gc(true)
+        @test all(ref -> ref.value === nothing, timelines)
+        @test all(discretes -> !isempty(only(discretes).t), histories)
     end
 
     @testset "deferred first partition save uses live pre-affect values" begin
@@ -2504,6 +2567,89 @@ end
     @test sol.discretes[p2_partition].t == [0.03]
 end
 
+@testset "saved-index observations replay clocks behind bound parameters" begin
+    @variables x(t) = 1.0 [irreducible = true] alias(t)
+    @discretes p(t) = 1.0
+    @parameters bound = 2p
+    update = ModelingToolkitBase.ImperativeAffect(modified = (; p)) do m, o, ctx, integ
+        return (; p = 2.0)
+    end
+    tick = SymbolicDiscreteCallback([0.02], update; reinitializealg = SciMLBase.NoInit())
+    observations = Tuple{Float64, Float64}[]
+    read_bound = ModelingToolkitBase.ImperativeAffect(observed = (; bound, alias)) do m, o, ctx, integ, observed_at
+        sol = SciMLBase.get_sol(integ)
+        for i in findall(==(0.02), sol.t)
+            point = observed_at(sol, i)
+            push!(observations, (point.bound, point.alias))
+        end
+        return (;)
+    end
+    read_event = SymbolicDiscreteCallback([0.03], read_bound; reinitializealg = SciMLBase.NoInit())
+    @mtkcompile sys = System(
+        [D(x) ~ p + bound], t, [x], [p, bound]; observed = [alias ~ bound + 1],
+        discrete_events = [tick, read_event]
+    )
+    sol = solve(ODEProblem(sys, [], (0.0, 0.04)), Tsit5(); dt = 0.01, adaptive = false)
+    @test SciMLBase.successful_retcode(sol)
+    @test observations == [(2.0, 3.0), (4.0, 5.0)]
+end
+
+@testset "saved-index observations require the full saved state" begin
+    @variables x(t) = 1.0 [irreducible = true] y(t) = 2.0 [irreducible = true]
+    observations = Tuple{Float64, Float64}[]
+    read_state = ModelingToolkitBase.ImperativeAffect(observed = (; x, y)) do m, o, ctx, integ, observed_at
+        sol = SciMLBase.get_sol(integ)
+        point = observed_at(sol, firstindex(sol.t))
+        push!(observations, (point.x, point.y))
+        return (;)
+    end
+    read_event = SymbolicDiscreteCallback([0.02], read_state; reinitializealg = SciMLBase.NoInit())
+    @mtkcompile sys = System([D(x) ~ 0.0, D(y) ~ 0.0], t; discrete_events = [read_event])
+    prob = ODEProblem(sys, [], (0.0, 0.03))
+    save_idxs = [variable_index(sys, y), variable_index(sys, x)]
+    sol = solve(prob, Tsit5(); save_idxs, dt = 0.01, adaptive = false)
+    @test first(sol.u) == [2.0, 1.0]
+    @test observations == [(1.0, 2.0)]
+    @test_throws ArgumentError solve(prob, Tsit5(); save_idxs = save_idxs[1:1], dt = 0.01, adaptive = false)
+end
+
+@testset "saved-index observations reject an ambiguous manual clock save" begin
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    manual = ModelingToolkitBase.ImperativeAffect(modified = (; x, p)) do m, o, ctx, integ
+        integ.ps[p] = 2.0
+        partition = timeseries_parameter_index(SciMLBase.get_sol(integ), p).timeseries_idx
+        SciMLBase.save_discretes!(integ, partition)
+        return (; x = 2.0, p = 2.0)
+    end
+    observations = Any[]
+    reader = ModelingToolkitBase.ImperativeAffect(observed = (; x, p)) do m, o, ctx, integ, observed_at
+        sol = SciMLBase.get_sol(integ)
+        for i in findall(==(0.02), sol.t)
+            push!(
+                observations, try
+                    observed_at(sol, i)
+                catch err
+                    err
+                end
+            )
+        end
+        return (;)
+    end
+    @mtkcompile sys = System(
+        [D(x) ~ 0.0], t, [x], [p];
+        discrete_events = [
+            SymbolicDiscreteCallback([0.02], manual; reinitializealg = SciMLBase.NoInit()),
+            SymbolicDiscreteCallback([0.03], reader; reinitializealg = SciMLBase.NoInit()),
+        ]
+    )
+    sol = solve(ODEProblem(sys, [], (0.0, 0.04)), Tsit5(); dt = 0.01, adaptive = false)
+    @test SciMLBase.successful_retcode(sol)
+    @test length(observations) == 2
+    @test first(observations) isa ArgumentError
+    @test last(observations) == (; x = 2.0, p = 2.0)
+end
+
 @testset "`reinitializealg` takes part in the hash of an event" begin
     @variables x(t)
     for cb in (
@@ -2587,6 +2733,7 @@ SymbolicIndexingInterface.finalize_parameters_hook!(s::AffectStandIn, sym) = pus
     sol = solve(prob, Tsit5(); abstol = 1.0e-10, reltol = 1.0e-10)
     @test isempty(sol.ps[g])
     @test isempty(sol.ps[h])
+    @test isempty(ModelingToolkitBase.discrete_save_storage(sol).pre_affect_values)
     sol = solve(prob, Tsit5(); abstol = 1.0e-10, reltol = 1.0e-10, save_discretes = true)
     @test sol.ps[g] == ref.ps[g]
     @test sol.ps[h] == ref.ps[h]
@@ -2596,6 +2743,7 @@ SymbolicIndexingInterface.finalize_parameters_hook!(s::AffectStandIn, sym) = pus
     )
     @test isempty(sol.ps[g])
     @test isempty(sol.ps[h])
+    @test isempty(ModelingToolkitBase.discrete_save_storage(sol).pre_affect_values)
 
     # `save_discretes` is forwarded to the solve, so it also applies to callbacks that are
     # not built from symbolic events, at initialization and after an affect
@@ -2636,6 +2784,8 @@ SymbolicIndexingInterface.finalize_parameters_hook!(s::AffectStandIn, sym) = pus
     parts = ModelingToolkitBase.functional_affect_parts(hooked)
     @test parts.modified_names == (:h,)
     @test parts.observed_names == (:x,)
+    @test hooked.reset_jumps === false
+    @test parts.reset_jumps === false
     standin = AffectStandIn([2.0], deepcopy(prob.p), 0.5)
     hooked(standin)
     @test getp(sys, h)(standin) ≈ 0.2

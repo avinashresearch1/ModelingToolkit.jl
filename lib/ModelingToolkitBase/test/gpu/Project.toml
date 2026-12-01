@@ -1,0 +1,11 @@
+[deps]
+CUDA = "052768ef-5323-5732-b1bb-66c8b64840ba"
+ModelingToolkitBase = "7771a370-6774-4173-bd38-47e70ca0b839"
+SymbolicIndexingInterface = "2efcf032-c050-4f8e-a9bb-153293bab1f5"
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[sources]
+ModelingToolkitBase = {path = "../.."}
+
+[compat]
+CUDA = "5, 6"

@@ -1103,11 +1103,13 @@ end
 # Required for DiffEqArray constructor to work during interpolation
 Base.size(::NestedGetIndex) = ()
 
-struct TrackedDiscreteStorage{T, S, V}
+mutable struct TrackedDiscreteStorage{T, S, V}
     buffers::T
     positions::Vector{Vector{Int}}
     pre_affect_values::Dict{Tuple{Int, Int}, V}
     initial_values::S
+    solution_times::WeakRef
+    in_affect::Bool
 end
 
 Base.eachindex(c::TrackedDiscreteStorage) = eachindex(c.buffers)
@@ -1130,16 +1132,18 @@ function discrete_save_storage(sol)
     return discrete_save_storage(SymbolicIndexingInterface.get_parameter_timeseries_collection(sol))
 end
 
-function capture_pre_affect_discrete_values!(integ::SciMLBase.DEIntegrator, partitions)
+function capture_pre_affect_discrete_values!(storage, sol, integ, partitions)
     isempty(partitions) && return
-    sol = SciMLBase.get_sol(integ)
-    storage = discrete_save_storage(sol)
-    storage === nothing && return
+    if hasproperty(integ, :opts) && isdefined(integ.opts, :save_discretes) && !integ.opts.save_discretes
+        return
+    end
     times = sol.t
     times isa Vector || return
     isempty(times) && return
     time = current_time(integ)
     last(times) == time || return
+    storage.solution_times.value === nothing && (storage.solution_times = WeakRef(times))
+    storage.solution_times.value === times || return
     ps = parameter_values(integ)
     for ts_idx in partitions
         isempty(current_time(storage[ts_idx])) || continue
@@ -1159,7 +1163,7 @@ function capture_pre_affect_discrete_values!(integ::SciMLBase.DEIntegrator, part
 end
 
 function SciMLBase.save_discretes!(
-        sol::SciMLBase.AbstractODESolution, time, vals::NestedGetIndex, timeseries_idx;
+        sol::SciMLBase.ODESolution, time, vals::NestedGetIndex, timeseries_idx;
         skip_duplicates = false
     )
     storage = discrete_save_storage(sol)
@@ -1168,11 +1172,16 @@ function SciMLBase.save_discretes!(
         sol, time, vals, timeseries_idx; skip_duplicates
     )
     if storage !== nothing && sol.t isa Vector
+        # Slices can share discrete storage, but their state-save indices are local.
+        storage.solution_times.value === nothing && (storage.solution_times = WeakRef(sol.t))
+        storage.solution_times.value === sol.t || return result
         positions = storage.positions[timeseries_idx]
         if length(positions) < length(state_values(storage[timeseries_idx]))
             # Each discrete save becomes visible at the state save after its affect.
             i = lastindex(sol.t)
-            push!(positions, i + (isempty(sol.t) || sol.t[i] != time))
+            # A manual save inside the affect has no solver-assigned state phase.
+            position = storage.in_affect ? 0 : i + (isempty(sol.t) || sol.t[i] != time)
+            push!(positions, position)
         end
     end
     return result
@@ -1209,7 +1218,7 @@ function SciMLBase.create_parameter_timeseries_collection(
     )
     storage = TrackedDiscreteStorage(
         Tuple(buffers), [Int[] for _ in 1:num_discretes],
-        Dict{Tuple{Int, Int}, partition_type}(), initial_values
+        Dict{Tuple{Int, Int}, partition_type}(), initial_values, WeakRef(nothing), false
     )
     return ParameterTimeseriesCollection(storage, copy(ps))
 end

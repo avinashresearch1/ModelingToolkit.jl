@@ -13,6 +13,9 @@ An affect can instead define `f(modified, observed, ctx, integ, observed_at)` to
 evaluate its observations at another state, parameter set, and time with
 `observed_at(u, p, t)`. For a timeseries solution, `observed_at(sol, i)` evaluates
 them at the saved index `i`, replaying their saved discrete parameter dependencies.
+At a discrete save time, replay requires save positions from the original ODE
+solution. A slice or a solution without those positions raises `ArgumentError`.
+Replay also requires the full saved state and assumes solver-managed discrete saves.
 If both signatures apply, the four-argument call takes precedence.
 Each  declaration`NamedTuple` should map an expression to a symbol; for example if we pass `observed=(; x = a + b)` this will alias the result of executing `a+b` in the system as `x`
 so the value of `a + b` will be accessible as `observed.x` in `f`. `modified` currently restricts symbolic expressions to only bare variables, so only tuples of the form
@@ -231,7 +234,9 @@ function solution_index_parameter_values(sol, i, partitions = nothing)
     ps = parameter_values(discs)
     partition_indices = isnothing(partitions) ? eachindex(discs) : partitions
     isempty(partition_indices) && return ps
+    ps = copy(ps)
     storage = discrete_save_storage(discs)
+    has_save_positions = storage !== nothing && storage.solution_times.value === sol.t
     time = sol.t[i]
     tspan = sol.prob.tspan
     reverse_time = last(tspan) < first(tspan)
@@ -240,21 +245,23 @@ function solution_index_parameter_values(sol, i, partitions = nothing)
         times = current_time(partition)
         j = searchsortedlast(times, time; rev = reverse_time)
         if j >= firstindex(times) && times[j] == time
-            positions = storage === nothing ? nothing : storage.positions[ts_idx]
-            if positions !== nothing && length(positions) == length(times)
-                while j >= firstindex(times) && times[j] == time && positions[j] > i
-                    j -= 1
-                end
-            elseif i < lastindex(sol.t) && sol.t[i + 1] == time
-                j = searchsortedfirst(times, time; rev = reverse_time)
+            if !has_save_positions || length(storage.positions[ts_idx]) != length(times)
+                throw(ArgumentError("Cannot replay discrete parameters at saved time $time without the original ODE solution's save positions"))
+            end
+            positions = storage.positions[ts_idx]
+            while j >= firstindex(times) && times[j] == time
+                position = positions[j]
+                iszero(position) && throw(ArgumentError("Cannot replay an event phase for a discrete save made inside an imperative affect"))
+                position <= i && break
+                j -= 1
             end
         end
 
         val = if j >= firstindex(times)
             state_values(partition, j)
-        elseif storage !== nothing && (pre_val = get(storage.pre_affect_values, (i, ts_idx), nothing)) !== nothing
+        elseif has_save_positions && (pre_val = get(storage.pre_affect_values, (i, ts_idx), nothing)) !== nothing
             pre_val
-        elseif storage !== nothing && i == firstindex(sol.t) && !isempty(times) &&
+        elseif has_save_positions && i == firstindex(sol.t) && !isempty(times) &&
                 first(times) == time == first(tspan)
             storage.initial_values[ts_idx]
         elseif isempty(times)
@@ -296,7 +303,7 @@ On a delay system the generated readers also take the history function,
 - `obs_partitions`: discrete timeseries indexes needed by the observed expressions
 - `mod_partitions`: discrete timeseries indexes written by the affect
 """
-struct FunctionalAffect{UF, CTX, MOF, OF, MN, OST, UPS, HF, OP, MP}
+struct FunctionalAffect{UF, CTX, ResetJumps, MOF, OF, MN, OST, UPS, HF, OP, MP}
     user_affect::UF
     ctx::CTX
     reset_jumps::Bool
@@ -308,6 +315,18 @@ struct FunctionalAffect{UF, CTX, MOF, OF, MN, OST, UPS, HF, OP, MP}
     hook_free_upd_funs::HF
     obs_partitions::OP
     mod_partitions::MP
+
+    function FunctionalAffect(
+            user_affect::UF, ctx::CTX, reset_jumps::Bool, mod_og_val_fun::MOF, obs_fun::OF,
+            mod_names::MN, obs_sym_tuple::OST, upd_funs::UPS, hook_free_upd_funs::HF,
+            obs_partitions::OP, mod_partitions::MP
+        ) where {UF, CTX, MOF, OF, MN, OST, UPS, HF, OP, MP}
+        # Device code needs to eliminate the jump reset path at compile time.
+        return new{UF, CTX, reset_jumps, MOF, OF, MN, OST, UPS, HF, OP, MP}(
+            user_affect, ctx, reset_jumps, mod_og_val_fun, obs_fun, mod_names,
+            obs_sym_tuple, upd_funs, hook_free_upd_funs, obs_partitions, mod_partitions
+        )
+    end
 end
 
 function FunctionalAffect(
@@ -320,21 +339,45 @@ function FunctionalAffect(
     )
 end
 
-@inline function affect_observations(fa::FunctionalAffect)
-    function observed_at(u, p, t)
-        return NamedTuple{unval(fa.obs_sym_tuple)}(fa.obs_fun(u, p, t))
-    end
-    function observed_at(sol::SciMLBase.AbstractTimeseriesSolution, i::Integer)
-        p = solution_index_parameter_values(sol, i, fa.obs_partitions)
-        return observed_at(state_values(sol, i), p, sol.t[i])
-    end
-    return observed_at
+struct AffectObservationReader{FA} <: Function
+    affect::FA
 end
 
-@inline function (fa::FunctionalAffect)(integ)
-    if integ isa SciMLBase.DEIntegrator
-        capture_pre_affect_discrete_values!(integ, fa.mod_partitions)
+@inline function (reader::AffectObservationReader)(u, p, t)
+    fa = reader.affect
+    return NamedTuple{unval(fa.obs_sym_tuple)}(fa.obs_fun(u, p, t))
+end
+
+function (reader::AffectObservationReader)(sol::SciMLBase.AbstractTimeseriesSolution, i::Integer)
+    subsystem = SciMLBase.get_saved_subsystem(sol)
+    if subsystem !== nothing && length(SciMLBase.get_saved_state_idxs(subsystem)) !=
+            length(state_values(sol.prob))
+        throw(ArgumentError("Cannot replay observations without the full saved state"))
     end
+    p = solution_index_parameter_values(sol, i, reader.affect.obs_partitions)
+    return reader(state_values(sol, i), p, sol.t[i])
+end
+
+@inline (fa::FunctionalAffect)(provider) = apply_functional_affect(fa, provider)
+
+function (fa::FunctionalAffect)(integ::SciMLBase.DEIntegrator)
+    sol = SciMLBase.get_sol(integ)
+    if !(sol isa SciMLBase.ODESolution) || (storage = discrete_save_storage(sol)) === nothing
+        return apply_functional_affect(fa, integ)
+    end
+    capture_pre_affect_discrete_values!(storage, sol, integ, fa.mod_partitions)
+    in_affect = storage.in_affect
+    storage.in_affect = true
+    try
+        return apply_functional_affect(fa, integ)
+    finally
+        storage.in_affect = in_affect
+    end
+end
+
+@inline function apply_functional_affect(
+        fa::FunctionalAffect{UF, CTX, ResetJumps}, integ
+    ) where {UF, CTX, ResetJumps}
     # Read through the SII getters, so any value provider works, not just an integrator
     u = state_values(integ)
     p = parameter_values(integ)
@@ -343,7 +386,7 @@ end
     modvals = fa.mod_og_val_fun(u, p, t)
     upd_component_array = NamedTuple{unval(fa.mod_names)}(modvals)
     # Read the observed expressions
-    observed_at = affect_observations(fa)
+    observed_at = AffectObservationReader(fa)
     obs_component_array = observed_at(u, p, t)
     # Call the user-supplied affect function
     args = (upd_component_array, obs_component_array, fa.ctx, integ)
@@ -353,7 +396,7 @@ end
     if !isnothing(upd_vals)
         _generated_writeback(integ, fa.upd_funs, upd_vals)
     end
-    return fa.reset_jumps && reset_aggregated_jumps!(integ)
+    return ResetJumps && reset_aggregated_jumps!(integ)
 end
 
 """
@@ -552,7 +595,8 @@ function compile_functional_affect(
     )
     obs_exprs = Symbolics.scalarize.(obs_exprs)
     obs_fun = build_explicit_observed_function(sys, obs_exprs, opts; output_type = Tuple)
-    obs_partitions = discrete_timeseries_indexes(sys, obs_exprs)
+    expanded_obs = get_ir_info(sys).obs_subber.(unwrap_vars(obs_exprs))
+    obs_partitions = discrete_timeseries_indexes(sys, expanded_obs)
     obs_sym_tuple = (obs_syms...,)
 
     # okay so now to generate the stuff to assign it back into the system

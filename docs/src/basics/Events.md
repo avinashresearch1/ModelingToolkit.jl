@@ -539,7 +539,7 @@ In our example, each event merely changes whether the furnace is on or off. Acco
 evaluate this before calling our function to fill out all of the numerical values, then apply them back to the system
 once our affect function returns. Furthermore, it will check that it is possible to do this assignment.
 
-The function given to `ImperativeAffect` needs to have the signature:
+The usual signature for the function given to `ImperativeAffect` is
 
 ```julia
 f(modified::NamedTuple, observed::NamedTuple, ctx, integrator)::NamedTuple
@@ -550,6 +550,25 @@ In our example, if `furnace_on` is `false`, then the value of the `x` that's pas
 The modified values should be passed out in the same format: to set `furnace_on` to `true` we need to return a tuple `(furnace_on = true)`.
 The examples does this with Setfield, recreating the result tuple before returning it; the returned tuple may optionally be missing values as
 well, in which case those values will not be written back to the problem.
+
+An affect can also take a fifth argument, `observed_at`. For example, a furnace
+affect can check the temperature at the previous state before switching on:
+
+```julia
+ModelingToolkit.ImperativeAffect(modified = (; furnace_on), observed = (; temp)) do x, o, c, integ, observed_at
+    previous = observed_at(integ.uprev, integ.p, integ.tprev)
+    return (; furnace_on = o.temp <= previous.temp)
+end
+```
+
+`observed_at(u, p, t)` evaluates the declared observations at the supplied state,
+parameters, and time. Use `observed_at(sol, i)` to evaluate them at a saved solution
+index and replay their saved discrete parameters. At a discrete save time, use
+the original ODE solution with discrete saving enabled. A slice or a solution
+without valid save positions raises `ArgumentError` at those times. Use full-state
+saves and solver-managed discrete saves for saved-index replay. A manual save
+inside the affect can raise `ArgumentError` if it leaves the phase ambiguous.
+If both affect signatures apply, the four-argument method takes precedence.
 
 Accordingly, we can now interpret the `ImperativeAffect` definitions to mean that when `temp = furnace_off_threshold` we
 will write `furnace_on = false` back to the system, and when `temp = furnace_on_threshold` we will write `furnace_on = true` back
