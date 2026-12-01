@@ -1,7 +1,10 @@
 using ModelingToolkitBase
 using Aqua
+using ExplicitImports: improper_explicit_imports
 using JET
+import LinearSolve
 using SciMLTesting
+using Test: @test, @testset
 
 # This is loaded only by MTKBifurcationKitExt, while remaining a hard dependency so
 # loading BifurcationKit alone still activates the extension.
@@ -56,6 +59,14 @@ const NONPUBLIC_EXPLICIT_IMPORTS = (
     :FunctionWrapper,
     # OffsetArrays
     :Origin,
+)
+
+# ExplicitImports treats extensions as separate module roots. The two ModelingToolkitBase
+# hooks are package-private, and SCCNonlinearSolve documents SCCAlg without declaring it public.
+const AFFINE_INITIALIZATION_IMPORT_OWNERS = (;
+    LinearInitializationSCC = ModelingToolkitBase,
+    _initialization_solver_verbosities = ModelingToolkitBase,
+    SCCAlg = ModelingToolkitBase.SCCNonlinearSolve,
 )
 
 # Externally-owned names reached by qualified access for which the owning package offers no
@@ -186,6 +197,24 @@ const REEXPORTED_API = (
     Symbol("@pack!"), Symbol("@unpack"), :UnPack,
 )
 
+@testset "Affine initialization extension imports" begin
+    extension = Base.get_extension(ModelingToolkitBase, :MTKLinearSolveExt)
+    @test extension isa Module
+    # SciMLTesting checks public imports only on Julia versions with Base.ispublic.
+    if VERSION >= v"1.11"
+        reported = improper_explicit_imports(ModelingToolkitBase; strict = false, skip = ())
+        @test any(pair -> first(pair) === extension, reported)
+        for (mod, imports) in reported
+            for entry in imports
+                entry.public_import === false || continue
+                haskey(AFFINE_INITIALIZATION_IMPORT_OWNERS, entry.name) || continue
+                @test mod === extension
+                @test entry.importing_from === AFFINE_INITIALIZATION_IMPORT_OWNERS[entry.name]
+            end
+        end
+    end
+end
+
 run_qa(
     ModelingToolkitBase;
     Aqua,
@@ -202,7 +231,9 @@ run_qa(
             allow_unanalyzable = GENERATED_ADT_MODULES,
             ignore = MACRO_ONLY_EXPLICIT_IMPORTS,
         ),
-        all_explicit_imports_are_public = (; ignore = NONPUBLIC_EXPLICIT_IMPORTS),
+        all_explicit_imports_are_public = (;
+            ignore = (NONPUBLIC_EXPLICIT_IMPORTS..., keys(AFFINE_INITIALIZATION_IMPORT_OWNERS)...),
+        ),
         all_qualified_accesses_are_public = (; ignore = NONPUBLIC_QUALIFIED_ACCESSES),
     ),
     reexports_allow = REEXPORTED_API,
