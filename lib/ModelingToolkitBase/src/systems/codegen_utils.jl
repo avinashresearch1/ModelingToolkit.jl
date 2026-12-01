@@ -1238,8 +1238,20 @@ end
 resolve_optimize_option(x) = x
 resolve_optimize_option(::Nothing) = nothing
 
-_oop_unimplemented(args...) = throw(Symbolics.FunctionUnimplementedError("out-of-place"))
-_iip_unimplemented(args...) = throw(Symbolics.FunctionUnimplementedError("in-place"))
+# Keep the serializable entry points local while letting Symbolics define which
+# exception its disabled variants throw.
+const _disabled_codegen_stubs = let
+    oop, iip = Symbolics.codegen_function(
+        IRStructure{VartypeT}(), SymbolicT[], Any[]; iip_config = (false, false)
+    )
+    (
+        RuntimeGeneratedFunction(@__MODULE__, @__MODULE__, oop),
+        RuntimeGeneratedFunction(@__MODULE__, @__MODULE__, iip),
+    )
+end
+
+_oop_unimplemented(args...) = _disabled_codegen_stubs[1]()
+_iip_unimplemented(args...) = _disabled_codegen_stubs[2](nothing)
 
 """
     $(TYPEDEF)
