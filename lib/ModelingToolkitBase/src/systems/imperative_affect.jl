@@ -228,6 +228,9 @@ end
 
 function solution_index_parameter_values(sol, i, partitions = nothing)
     if SymbolicIndexingInterface.is_parameter_timeseries(sol) != SymbolicIndexingInterface.Timeseries()
+        if partitions !== nothing && !isempty(partitions)
+            throw(ArgumentError("Cannot replay discrete parameters without saved clock history"))
+        end
         return parameter_values(sol)
     end
     discs = SymbolicIndexingInterface.get_parameter_timeseries_collection(sol)
@@ -361,6 +364,9 @@ end
 @inline (fa::FunctionalAffect)(provider) = apply_functional_affect(fa, provider)
 
 function (fa::FunctionalAffect)(integ::SciMLBase.DEIntegrator)
+    if isempty(fa.mod_partitions) && !hasproperty(integ, :sol)
+        return apply_functional_affect(fa, integ)
+    end
     sol = SciMLBase.get_sol(integ)
     if !(sol isa SciMLBase.ODESolution) || (storage = discrete_save_storage(sol)) === nothing
         return apply_functional_affect(fa, integ)
@@ -595,7 +601,8 @@ function compile_functional_affect(
     )
     obs_exprs = Symbolics.scalarize.(obs_exprs)
     obs_fun = build_explicit_observed_function(sys, obs_exprs, opts; output_type = Tuple)
-    expanded_obs = get_ir_info(sys).obs_subber.(unwrap_vars(obs_exprs))
+    normalized_obs = substitute(unwrap_vars(obs_exprs), get_namespace_map(sys))
+    expanded_obs = get_ir_info(sys).obs_subber.(normalized_obs)
     obs_partitions = discrete_timeseries_indexes(sys, expanded_obs)
     obs_sym_tuple = (obs_syms...,)
 

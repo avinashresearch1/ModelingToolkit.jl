@@ -2348,6 +2348,8 @@ end
     @testset "saved-index replay requires matching phase metadata" begin
         post = last(event_indices)
         @test_throws ArgumentError ModelingToolkitBase.solution_index_parameter_values(sol[[post]], 1)
+        without_history = @set sol.discretes = nothing
+        @test_throws ArgumentError ModelingToolkitBase.solution_index_parameter_values(without_history, post, (1,))
         original = first(event_indices)
         storage = ModelingToolkitBase.discrete_save_storage(sol)
         positions = copy(only(storage.positions))
@@ -2613,6 +2615,30 @@ end
     @test_throws ArgumentError solve(prob, Tsit5(); save_idxs = save_idxs[1:1], dt = 0.01, adaptive = false)
 end
 
+@testset "saved-index observations replay system-qualified parameters" begin
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    qualified_p = ModelingToolkitBase.renamespace(:sys, p)
+    write_event = SymbolicDiscreteCallback(
+        [0.02], [p ~ 2.0]; discrete_parameters = [p], reinitializealg = SciMLBase.NoInit()
+    )
+    observations = Float64[]
+    read_qualified = ModelingToolkitBase.ImperativeAffect(
+        observed = (; p = qualified_p), skip_checks = true
+    ) do m, o, ctx, integ, observed_at
+        sol = SciMLBase.get_sol(integ)
+        for i in findall(==(0.02), sol.t)
+            push!(observations, observed_at(sol, i).p)
+        end
+        return (;)
+    end
+    read_event = SymbolicDiscreteCallback([0.03], read_qualified; reinitializealg = SciMLBase.NoInit())
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [write_event, read_event])
+    sol = solve(ODEProblem(sys, [], (0.0, 0.04)), Tsit5(); dt = 0.01, adaptive = false)
+    @test SciMLBase.successful_retcode(sol)
+    @test observations == [1.0, 2.0]
+end
+
 @testset "saved-index observations reject an ambiguous manual clock save" begin
     @variables x(t) = 1.0 [irreducible = true]
     @discretes p(t) = 1.0
@@ -2677,6 +2703,16 @@ SymbolicIndexingInterface.state_values(s::AffectStandIn) = s.state
 SymbolicIndexingInterface.parameter_values(s::AffectStandIn) = s.params
 SymbolicIndexingInterface.current_time(s::AffectStandIn) = s.time
 SymbolicIndexingInterface.finalize_parameters_hook!(s::AffectStandIn, sym) = push!(s.hook_calls, sym)
+
+struct AffectIntegratorStandIn{U, P, T} <: SciMLBase.DEIntegrator{Nothing, true, U, T}
+    u::U
+    p::P
+    t::T
+end
+SymbolicIndexingInterface.state_values(integ::AffectIntegratorStandIn) = integ.u
+SymbolicIndexingInterface.parameter_values(integ::AffectIntegratorStandIn) = integ.p
+SymbolicIndexingInterface.current_time(integ::AffectIntegratorStandIn) = integ.t
+SciMLBase.derivative_discontinuity!(::AffectIntegratorStandIn, ::Bool) = nothing
 
 @testset "`affect_transform` and `save_discretes`" begin
     @variables x(t) = 1.0
@@ -2796,6 +2832,14 @@ SymbolicIndexingInterface.finalize_parameters_hook!(s::AffectStandIn, sym) = pus
     parts.setters.h(standin, 0.5)
     @test getp(sys, h)(standin) == 0.5
     @test isempty(standin.hook_calls)
+
+    state_only = ModelingToolkitBase.ImperativeAffect(modified = (; x)) do m, o, c, integ
+        return (; x = m.x + 1)
+    end
+    compiled = ModelingToolkitBase.compile_functional_affect(state_only, sys)
+    lightweight = AffectIntegratorStandIn([2.0], deepcopy(prob.p), 0.5)
+    compiled(lightweight)
+    @test state_values(lightweight) == [3.0]
 
     # the vector continuous callback path
     @variables y(t) = 1.0
