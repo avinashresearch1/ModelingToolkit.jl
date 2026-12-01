@@ -98,6 +98,27 @@ end
         end
     end
 
+    @testset "FMI 2 SimpleAdder parameter remake" begin
+        path = joinpath(FIXTURE_FMUS, "SimpleAdder.fmu")
+        tspan = (0.0, 1.0)
+        sys = adder_system(loadFMU(path; type = :CS); stop_time = nothing)
+        prob = ODEProblem(sys, [sys.adder.c => 0.0], tspan)
+        initial = solve(prob, Tsit5())
+        @test SciMLBase.successful_retcode(initial)
+        @test initial[sys.adder.out2][end] ≈ 8.0
+
+        remade = solve(remake(prob; p = [sys.adder.value => 5.0]), Tsit5())
+        fresh_sys = adder_system(loadFMU(path; type = :CS); stop_time = nothing)
+        fresh = solve(
+            ODEProblem(fresh_sys, [fresh_sys.adder.c => 0.0, fresh_sys.adder.value => 5.0], tspan),
+            Tsit5()
+        )
+        @test SciMLBase.successful_retcode(remade)
+        @test SciMLBase.successful_retcode(fresh)
+        @test remade[sys.adder.out2][end] ≈ 16.0
+        @test remade[sys.adder.out2][end] ≈ fresh[fresh_sys.adder.out2][end]
+    end
+
     @testset "Variable communication rounding at the experiment limit" begin
         start, finish = 0.001, 0.01
         @test start + (finish - start) > finish
