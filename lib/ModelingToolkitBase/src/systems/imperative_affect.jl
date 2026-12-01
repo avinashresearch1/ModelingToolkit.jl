@@ -352,19 +352,25 @@ end
 end
 
 function (reader::AffectObservationReader)(sol::SciMLBase.AbstractTimeseriesSolution, i::Integer)
+    partitions = reader.affect.obs_partitions
+    if partitions === nothing
+        throw(ArgumentError("Cannot replay observations of event-modified parameters without saved clock history"))
+    end
     subsystem = SciMLBase.get_saved_subsystem(sol)
     if subsystem !== nothing && length(SciMLBase.get_saved_state_idxs(subsystem)) !=
             length(state_values(sol.prob))
         throw(ArgumentError("Cannot replay observations without the full saved state"))
     end
-    p = solution_index_parameter_values(sol, i, reader.affect.obs_partitions)
+    p = solution_index_parameter_values(sol, i, partitions)
     return reader(state_values(sol, i), p, sol.t[i])
 end
 
 @inline (fa::FunctionalAffect)(provider) = apply_functional_affect(fa, provider)
 
 function (fa::FunctionalAffect)(integ::SciMLBase.DEIntegrator)
-    if isempty(fa.mod_partitions) && !hasproperty(integ, :sol)
+    if !hasproperty(integ, :sol) &&
+            which(SciMLBase.get_sol, Tuple{typeof(integ)}) ===
+            which(SciMLBase.get_sol, Tuple{SciMLBase.DEIntegrator})
         return apply_functional_affect(fa, integ)
     end
     sol = SciMLBase.get_sol(integ)
@@ -468,6 +474,15 @@ end
 function discrete_timeseries_indexes(sys, exprs)
     indices = SymbolicIndexingInterface.get_all_timeseries_indexes(sys, exprs)
     return Tuple(idx for idx in indices if idx isa Int)
+end
+
+function observation_discrete_partitions(sys, exprs)
+    is_split(sys) && return discrete_timeseries_indexes(sys, exprs)
+    discretes = get_all_discretes(sys)
+    isempty(discretes) && return ()
+    variables = Set{SymbolicT}()
+    SU.search_variables!(variables, exprs; is_atomic = OperatorIsAtomic{SU.Operator}())
+    return any(in(discretes), variables) ? nothing : ()
 end
 
 function compile_hook_free_setter(sys, sym)
@@ -603,7 +618,7 @@ function compile_functional_affect(
     obs_fun = build_explicit_observed_function(sys, obs_exprs, opts; output_type = Tuple)
     normalized_obs = substitute(unwrap_vars(obs_exprs), get_namespace_map(sys))
     expanded_obs = get_ir_info(sys).obs_subber.(normalized_obs)
-    obs_partitions = discrete_timeseries_indexes(sys, expanded_obs)
+    obs_partitions = observation_discrete_partitions(sys, expanded_obs)
     obs_sym_tuple = (obs_syms...,)
 
     # okay so now to generate the stuff to assign it back into the system

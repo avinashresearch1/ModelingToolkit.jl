@@ -1110,6 +1110,7 @@ mutable struct TrackedDiscreteStorage{T, S, V}
     initial_values::S
     solution_times::WeakRef
     in_affect::Bool
+    first_post_affect_positions::Vector{Int}
 end
 
 Base.eachindex(c::TrackedDiscreteStorage) = eachindex(c.buffers)
@@ -1146,6 +1147,7 @@ function capture_pre_affect_discrete_values!(storage, sol, integ, partitions)
     storage.solution_times.value === times || return
     ps = parameter_values(integ)
     for ts_idx in partitions
+        storage.first_post_affect_positions[ts_idx] = lastindex(times) + 1
         isempty(current_time(storage[ts_idx])) || continue
         val = nothing
         j = lastindex(times)
@@ -1180,7 +1182,13 @@ function SciMLBase.save_discretes!(
             # Each discrete save becomes visible at the state save after its affect.
             i = lastindex(sol.t)
             # A manual save inside the affect has no solver-assigned state phase.
-            position = storage.in_affect ? 0 : i + (isempty(sol.t) || sol.t[i] != time)
+            position = if storage.in_affect
+                0
+            else
+                first_post_affect = storage.first_post_affect_positions[timeseries_idx]
+                storage.first_post_affect_positions[timeseries_idx] = 0
+                max(first_post_affect, i + (isempty(sol.t) || sol.t[i] != time))
+            end
             push!(positions, position)
         end
     end
@@ -1218,7 +1226,8 @@ function SciMLBase.create_parameter_timeseries_collection(
     )
     storage = TrackedDiscreteStorage(
         Tuple(buffers), [Int[] for _ in 1:num_discretes],
-        Dict{Tuple{Int, Int}, partition_type}(), initial_values, WeakRef(nothing), false
+        Dict{Tuple{Int, Int}, partition_type}(), initial_values, WeakRef(nothing), false,
+        zeros(Int, num_discretes)
     )
     return ParameterTimeseriesCollection(storage, copy(ps))
 end

@@ -2433,6 +2433,25 @@ end
         end
     end
 
+    @testset "parameter-only initial affect without a post-affect state save" begin
+        update = ModelingToolkitBase.ImperativeAffect(modified = (; phase_p)) do m, o, ctx, integ
+            SciMLBase.derivative_discontinuity!(integ, false)
+            return (; phase_p = 2.0)
+        end
+        initial = SymbolicDiscreteCallback([0.0], update; reinitializealg = SciMLBase.NoInit())
+        strip(aff, ev, sys; role) = ModelingToolkitBase.without_parameter_hooks(aff)
+        @mtkcompile initial_sys = System(
+            [D(phase_x) ~ 0.0], t, [phase_x], [phase_p]; discrete_events = [initial]
+        )
+        prob = ODEProblem(initial_sys, [], (0.0, 0.04); affect_transform = strip)
+        initial_sol = solve(prob, Tsit5(); dt = 0.01, adaptive = false, save_start = true)
+        @test SciMLBase.successful_retcode(initial_sol)
+        @test count(==(0.0), initial_sol.t) == 1
+        get_phase_p = getp(initial_sys, phase_p)
+        @test get_phase_p(ModelingToolkitBase.solution_index_parameter_values(initial_sol, 1)) == 1.0
+        @test get_phase_p(ModelingToolkitBase.solution_index_parameter_values(initial_sol, 2)) == 2.0
+    end
+
     @testset "discarded solutions release discrete save-position bookkeeping" begin
         kept = solve(ODEProblem(sys, [], (0.0, 0.04)), Tsit5(); dt = 0.01, adaptive = false)
         kept_ref = WeakRef(ModelingToolkitBase.discrete_save_storage(kept).positions)
@@ -2676,6 +2695,38 @@ end
     @test last(observations) == (; x = 2.0, p = 2.0)
 end
 
+@testset "unsplit replay rejects event-modified parameters without history" begin
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    update = ModelingToolkitBase.ImperativeAffect(modified = (; p)) do m, o, ctx, integ
+        return (; p = 2.0)
+    end
+    observations = Any[]
+    reader = ModelingToolkitBase.ImperativeAffect(observed = (; p)) do m, o, ctx, integ, observed_at
+        sol = SciMLBase.get_sol(integ)
+        push!(
+            observations, try
+                observed_at(sol, firstindex(sol.t))
+            catch err
+                err
+            end
+        )
+        return (;)
+    end
+    @named unsplit = System(
+        [D(x) ~ p], t, [x], [p];
+        discrete_events = [
+            SymbolicDiscreteCallback([0.02], update; reinitializealg = SciMLBase.NoInit()),
+            SymbolicDiscreteCallback([0.03], reader; reinitializealg = SciMLBase.NoInit()),
+        ]
+    )
+    sys = mtkcompile(unsplit; split = false)
+    sol = solve(ODEProblem(sys, [], (0.0, 0.04)), Tsit5(); dt = 0.01, adaptive = false)
+    @test SciMLBase.successful_retcode(sol)
+    @test getp(sys, p)(sol) == 2.0
+    @test only(observations) isa ArgumentError
+end
+
 @testset "`reinitializealg` takes part in the hash of an event" begin
     @variables x(t)
     for cb in (
@@ -2840,6 +2891,8 @@ SciMLBase.derivative_discontinuity!(::AffectIntegratorStandIn, ::Bool) = nothing
     lightweight = AffectIntegratorStandIn([2.0], deepcopy(prob.p), 0.5)
     compiled(lightweight)
     @test state_values(lightweight) == [3.0]
+    stripped(lightweight)
+    @test getp(sys, h)(lightweight) ≈ 0.3
 
     # the vector continuous callback path
     @variables y(t) = 1.0
