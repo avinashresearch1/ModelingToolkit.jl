@@ -6,7 +6,7 @@ using ModelingToolkitBase: MTKParameters, ParameterIndex, NONNUMERIC_PORTION, Ab
 import ModelingToolkitBase
 import ModelingToolkitBase as MTK
 import SciMLStructures
-import SymbolicIndexingInterface: remake_buffer, parameter_index
+import SymbolicIndexingInterface: remake_buffer
 import SciMLBase: AbstractNonlinearProblem, remake
 
 function ChainRulesCore.rrule(::typeof(MTK._static_initialization_buffer), prototype, values)
@@ -117,10 +117,11 @@ end
 
 function remake_value_tangents(f, vals::Tuple, idxs)
     # Keep each tuple position inferable, including replacements with no selector.
-    slots = ntuple(Val(length(vals))) do i
+    positions = ntuple(identity, Val(length(vals)))
+    slots = map(positions) do i
         get(idxs, firstindex(idxs) + (i - 1), nothing)
     end
-    return map(f, vals, slots)
+    return map((val, index, position) -> remake_value_tangent(f, val, index, position), vals, slots, positions)
 end
 
 function remake_value_tangents(f, vals::AbstractArray, idxs)
@@ -129,59 +130,152 @@ function remake_value_tangents(f, vals::AbstractArray, idxs)
         positions = MTK.similar_type(vals, Int)(positions)
     end
     return map(vals, positions) do val, i
-        f(val, get(idxs, firstindex(idxs) + (i - firstindex(vals)), nothing))
+        position = i - firstindex(vals) + 1
+        index = get(idxs, firstindex(idxs) + (position - 1), nothing)
+        remake_value_tangent(f, val, index, position)
     end
 end
 
-remake_value_tangents(f, vals, idxs) = remake_value_tangents(f, collect(vals), idxs)
+function remake_value_tangent(f, val, index, position)
+    val === missing && return NoTangent()
+    return index === nothing ? zero_tangent(val) : f(index, position, 1)
+end
+
+function remake_value_tangent(f, val, indices::Dict{Int, ParameterIndex}, position)
+    val === missing && return NoTangent()
+    elements = LinearIndices(val)
+    first_element = firstindex(elements)
+    return map(val, elements) do value, i
+        element = i - first_element + 1
+        index = get(indices, element, nothing)
+        index === nothing ? zero_tangent(value) : f(index, position, element)
+    end
+end
+
+function record_remake_write!(consumed_idxs, writers, index, position, first_element = 1)
+    push!(consumed_idxs, index)
+    index.portion isa SciMLStructures.Tunable || return nothing
+    # Each tunable element depends only on its final write, even when selectors overlap.
+    for (element, slot) in enumerate(index.idx)
+        writers[slot] = (position, first_element + (element - 1))
+    end
+    return nothing
+end
+
+function remake_tunable_tangent(seed, idx, position, first_element, writers)
+    seed isa ChainRulesCore.AbstractZero && return seed
+    if idx isa Int
+        tangent = seed[idx]
+        return writers[idx] == (position, first_element) ? tangent : zero(tangent)
+    end
+    elements = LinearIndices(idx)
+    start = firstindex(elements)
+    return map(idx, seed[idx], elements) do slot, tangent, element
+        writer = (position, first_element + (element - start))
+        writers[slot] == writer ? tangent : zero(tangent)
+    end
+end
+
+function mask_remake_tunables(seed, oldtunables, indices)
+    mask_seed = seed isa MTK.StaticArray ? collect(seed) : seed
+    tangent = selected_tangents(mask_seed, indices)
+    if tangent isa AbstractArray && (seed isa MTK.StaticArray || oldtunables isa MTK.StaticArray)
+        return ChainRulesCore.ProjectTo(oldtunables)(tangent)
+    end
+    return tangent
+end
+
+function remake_with_write_indices(indp, oldbuf, idxs, vals)
+    consumed_idxs = ParameterIndex[]
+    writers = Dict{Int, Tuple{Int, Int}}()
+    if vals isa Union{AbstractArray, Tuple} &&
+            idxs isa Union{AbstractArray{<:ParameterIndex}, Tuple{Vararg{ParameterIndex}}}
+        newbuf = remake_buffer(indp, oldbuf, idxs, vals)
+        if idxs isa Tuple && vals isa AbstractArray && isconcretetype(eltype(vals)) &&
+                firstindex(vals) != 1
+            # The generated tuple path uses vals[i], including on offset arrays.
+            value_idxs = Vector{Union{Nothing, ParameterIndex}}(nothing, length(vals))
+            for (i, index) in enumerate(idxs)
+                position = i - firstindex(vals) + 1
+                value_idxs[position] = index
+                record_remake_write!(consumed_idxs, writers, index, position)
+            end
+            return newbuf, vals, value_idxs, consumed_idxs, writers
+        end
+        value_idxs = idxs isa AbstractArray ? copy(idxs) : idxs
+        for (position, (index, _)) in enumerate(zip(value_idxs, vals))
+            record_remake_write!(consumed_idxs, writers, index, position)
+        end
+        return newbuf, vals, value_idxs, consumed_idxs, writers
+    end
+
+    # The generic forward method handles symbolic precedence and can expand a
+    # symbolic array into writes for individual elements. Record those actual writes.
+    values = vals isa Union{AbstractArray, Tuple} ? vals : Vector{eltype(vals)}()
+    value_idxs = Union{Nothing, ParameterIndex, Dict{Int, ParameterIndex}}[]
+    function record_replacement(value)
+        push!(value_idxs, nothing)
+        # Keep the values the forward loop consumed from a single-pass iterator.
+        values === vals || push!(values, value)
+        return nothing
+    end
+    function record_write(position, index, element)
+        if element === nothing
+            value_idxs[position] = index
+            record_remake_write!(consumed_idxs, writers, index, position)
+        else
+            indices = value_idxs[position]
+            if indices === nothing
+                indices = value_idxs[position] = Dict{Int, ParameterIndex}()
+            end
+            indices[element] = index
+            record_remake_write!(consumed_idxs, writers, index, position, element)
+        end
+        return nothing
+    end
+    newbuf = MTK.__remake_buffer(indp, oldbuf, idxs, vals; record_replacement, record_write)
+    return newbuf, values, value_idxs, consumed_idxs, writers
+end
 
 function ChainRulesCore.rrule(
         ::typeof(remake_buffer), indp, oldbuf::MTKParameters, idxs, vals
     )
-    if idxs isa AbstractSet
-        idxs = collect(idxs)
-    end
-    idxs = map(idxs) do i
-        i isa ParameterIndex ? i : parameter_index(indp, i)
-    end
-    newbuf = remake_buffer(indp, oldbuf, idxs, vals)
-    tunable_idxs = reduce(
-        vcat, (idx.idx for idx in idxs if idx.portion isa SciMLStructures.Tunable);
-        init = Union{Int, AbstractVector{Int}}[]
+    newbuf, values, value_idxs, consumed_idxs, tunable_writers = remake_with_write_indices(
+        indp, oldbuf, idxs, vals
     )
+    tunable_idxs = collect(keys(tunable_writers))
     initials_idxs = reduce(
-        vcat, (idx.idx for idx in idxs if idx.portion isa SciMLStructures.Initials);
+        vcat, (idx.idx for idx in consumed_idxs if idx.portion isa SciMLStructures.Initials);
         init = Union{Int, AbstractVector{Int}}[]
     )
-    disc_idxs = subset_idxs(idxs, SciMLStructures.Discrete(), oldbuf.discrete)
-    const_idxs = subset_idxs(idxs, SciMLStructures.Constants(), oldbuf.constant)
-    nn_idxs = subset_idxs(idxs, NONNUMERIC_PORTION, oldbuf.nonnumeric)
+    disc_idxs = subset_idxs(consumed_idxs, SciMLStructures.Discrete(), oldbuf.discrete)
+    const_idxs = subset_idxs(consumed_idxs, SciMLStructures.Constants(), oldbuf.constant)
+    nn_idxs = subset_idxs(consumed_idxs, NONNUMERIC_PORTION, oldbuf.nonnumeric)
 
-    pullback = let idxs = idxs
+    pullback = let values = values, value_idxs = value_idxs
         function remake_buffer_pullback(buf′)
             buf′ = unthunk(buf′)
             f′ = NoTangent()
             indp′ = NoTangent()
 
             if buf′ isa AbstractArray
-                seed = buf′ isa MTK.StaticArray ? collect(buf′) : buf′
-                tunable = selected_tangents(seed, tunable_idxs)
-                if buf′ isa MTK.StaticArray || oldbuf.tunable isa MTK.StaticArray
-                    tunable = ChainRulesCore.ProjectTo(oldbuf.tunable)(tunable)
-                end
+                tunable = mask_remake_tunables(buf′, oldbuf.tunable, tunable_idxs)
                 initials = discrete = constant = nonnumeric = NoTangent()
-                vals′ = remake_value_tangents(vals, idxs) do val, i
-                    i === nothing && return zero_tangent(val)
-                    i.portion isa SciMLStructures.Tunable ? buf′[i.idx] : ZeroTangent()
+                vals′ = remake_value_tangents(values, value_idxs) do i, position, element
+                    i.portion isa SciMLStructures.Tunable || return ZeroTangent()
+                    return remake_tunable_tangent(buf′, i.idx, position, element, tunable_writers)
                 end
             else
-                tunable = selected_tangents(buf′.tunable, tunable_idxs)
+                tunable = mask_remake_tunables(buf′.tunable, oldbuf.tunable, tunable_idxs)
                 initials = selected_tangents(buf′.initials, initials_idxs)
                 discrete = selected_tangents(buf′.discrete, disc_idxs)
                 constant = selected_tangents(buf′.constant, const_idxs)
                 nonnumeric = selected_tangents(buf′.nonnumeric, nn_idxs)
-                vals′ = remake_value_tangents(vals, idxs) do val, i
-                    i === nothing ? zero_tangent(val) : MTK._ducktyped_parameter_values(buf′, i)
+                vals′ = remake_value_tangents(values, value_idxs) do i, position, element
+                    if i.portion isa SciMLStructures.Tunable
+                        return remake_tunable_tangent(buf′.tunable, i.idx, position, element, tunable_writers)
+                    end
+                    return MTK._ducktyped_parameter_values(buf′, i)
                 end
             end
             oldbuf′ = Tangent{typeof(oldbuf)}(;

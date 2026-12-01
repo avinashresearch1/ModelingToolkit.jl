@@ -628,7 +628,7 @@ end
 
 function restore_static_buffers(oldbufs::Tuple, newbufs::Tuple)
     return ntuple(Val(length(newbufs))) do i
-        similar_type.(oldbufs[i], eltype(newbufs[i]))(newbufs[i])
+        similar_type(oldbufs[i], eltype(newbufs[i]))(newbufs[i])
     end
 end
 
@@ -755,14 +755,17 @@ function _remake_buffer(indp, oldbuf::MTKParameters, idxs, vals; validate = true
     return __remake_buffer(indp, oldbuf, idxs, vals; validate)
 end
 
-function __remake_buffer(indp, oldbuf::MTKParameters, idxs, vals; validate = true)
+function __remake_buffer(
+        indp, oldbuf::MTKParameters, idxs, vals; validate = true,
+        record_replacement = Returns(nothing), record_write = Returns(nothing)
+    )
     newbuf = @set oldbuf.tunable = similar(oldbuf.tunable, Any)
     @set! newbuf.initials = similar(oldbuf.initials, Any)
     @set! newbuf.discrete = Tuple(similar(buf, Any) for buf in newbuf.discrete)
     @set! newbuf.constant = Tuple(similar(buf, Any) for buf in newbuf.constant)
     @set! newbuf.nonnumeric = Tuple(similar(buf, Any) for buf in newbuf.nonnumeric)
 
-    function handle_parameter(ic, sym, idx, val)
+    function handle_parameter(ic, sym, idx, val, replacement, element = nothing)
         if validate
             if sym === nothing
                 validate_parameter_type(ic, idx, val)
@@ -772,7 +775,8 @@ function __remake_buffer(indp, oldbuf::MTKParameters, idxs, vals; validate = tru
         end
         # `ParameterIndex(idx)` turns off size validation since it relies on there
         # being an existing value
-        return set_parameter!(newbuf, val, ParameterIndex(idx))
+        set_parameter!(newbuf, val, ParameterIndex(idx))
+        return record_write(replacement, idx, element)
     end
 
     handled_idxs = Set{ParameterIndex}()
@@ -781,7 +785,8 @@ function __remake_buffer(indp, oldbuf::MTKParameters, idxs, vals; validate = tru
     # the index cache.
     sys = indp_to_system(indp)
     ic = get_index_cache(sys)
-    for (idx, val) in zip(idxs, vals)
+    for (replacement, (idx, val)) in enumerate(zip(idxs, vals))
+        record_replacement(val)
         sym = nothing
         if val === missing
             val = get_temporary_value(idx)
@@ -797,7 +802,7 @@ function __remake_buffer(indp, oldbuf::MTKParameters, idxs, vals; validate = tru
                 continue
             end
             idx in handled_idxs && continue
-            handle_parameter(ic, sym, idx, val)
+            handle_parameter(ic, sym, idx, val, replacement)
             push!(handled_idxs, idx)
         elseif symbolic_type(idx) == ArraySymbolic()
             sym = idx
@@ -807,7 +812,7 @@ function __remake_buffer(indp, oldbuf::MTKParameters, idxs, vals; validate = tru
                     throw(ParameterNotInSystem(sym))
                 size(sym) == size(val) || throw(InvalidParameterSizeException(sym, val))
 
-                for (i, vali) in zip(eachindex(sym), eachindex(val))
+                for (element, (i, vali)) in enumerate(zip(eachindex(sym), eachindex(val)))
                     idx = parameter_index(ic, sym[i])
                     if idx === nothing
                         @SciMLMessage(
@@ -818,19 +823,19 @@ function __remake_buffer(indp, oldbuf::MTKParameters, idxs, vals; validate = tru
                     end
                     # Intentionally don't check handled_idxs here because array variables always take priority
                     # See Issue#2804
-                    handle_parameter(ic, sym[i], idx, val[vali])
+                    handle_parameter(ic, sym[i], idx, val[vali], replacement, element)
                     push!(handled_idxs, idx)
                 end
             else
                 idx in handled_idxs && continue
-                handle_parameter(ic, sym, idx, val)
+                handle_parameter(ic, sym, idx, val, replacement)
                 push!(handled_idxs, idx)
             end
         else # NotSymbolic
             if !(idx isa ParameterIndex)
                 throw(ArgumentError("Expected index for parameter to be a symbolic variable or `ParameterIndex`, got $idx"))
             end
-            handle_parameter(ic, nothing, idx, val)
+            handle_parameter(ic, nothing, idx, val, replacement)
         end
     end
 

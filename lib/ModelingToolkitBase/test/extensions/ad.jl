@@ -197,6 +197,92 @@ end
         @test last(back(ChainRulesCore.Tangent{typeof(oldbuf)}(; tunable = seed))) == (3.0, 0.0)
     end
 
+    @testset "Only consumed selectors mask the old buffer" begin
+        newbuf, back = ChainRulesCore.rrule(
+            remake_buffer, sys, oldbuf, [updated_idx, retained_idx], [7.0]
+        )
+        @test get_updated(newbuf) == 7.0
+        @test get_retained(newbuf) == 3.0
+        for cotangent in (seed, ChainRulesCore.Tangent{typeof(oldbuf)}(; tunable = seed))
+            _, _, buf′, _, vals′ = back(cotangent)
+            @test buf′.tunable[updated_idx.idx] == 0.0
+            @test buf′.tunable[retained_idx.idx] == -2.0
+            @test vals′ == [3.0]
+        end
+    end
+
+    @testset "Repeated tunable selector uses the last write" begin
+        newbuf, back = ChainRulesCore.rrule(
+            remake_buffer, sys, oldbuf, (updated_idx, updated_idx), (7.0, 11.0)
+        )
+        @test get_updated(newbuf) == 11.0
+        for cotangent in (seed, ChainRulesCore.Tangent{typeof(oldbuf)}(; tunable = seed))
+            _, _, buf′, _, vals′ = back(cotangent)
+            @test buf′.tunable[updated_idx.idx] == 0.0
+            @test buf′.tunable[retained_idx.idx] == -2.0
+            @test vals′ == (0.0, 3.0)
+        end
+    end
+
+    @testset "Repeated symbolic selector uses the first write" begin
+        selectors = (updated, updated)
+        vals = (7.0, 11.0)
+        newbuf, back = ChainRulesCore.rrule(remake_buffer, sys, oldbuf, selectors, vals)
+        @test get_updated(newbuf) == get_updated(remake_buffer(sys, oldbuf, selectors, vals)) == 7.0
+        for cotangent in (seed, ChainRulesCore.Tangent{typeof(oldbuf)}(; tunable = seed))
+            _, _, buf′, _, vals′ = back(cotangent)
+            @test buf′.tunable[updated_idx.idx] == 0.0
+            @test buf′.tunable[retained_idx.idx] == -2.0
+            @test vals′ == (3.0, 0.0)
+        end
+    end
+
+    @testset "Only consumed values are read from an iterator" begin
+        single_pass = Iterators.Stateful([7.0, 11.0])
+        for vals in (single_pass, Iterators.repeated(7.0))
+            newbuf, back = ChainRulesCore.rrule(remake_buffer, sys, oldbuf, [updated_idx], vals)
+            @test get_updated(newbuf) == 7.0
+            for cotangent in (seed, ChainRulesCore.Tangent{typeof(oldbuf)}(; tunable = seed))
+                _, _, buf′, _, vals′ = back(cotangent)
+                @test buf′.tunable[updated_idx.idx] == 0.0
+                @test buf′.tunable[retained_idx.idx] == -2.0
+                @test vals′ == [3.0]
+            end
+        end
+        @test collect(single_pass) == [11.0]
+    end
+
+    @testset "Tuple selector with offset-indexed replacements" begin
+        vals = ModelingToolkitBase.Origin(0)([11.0, 7.0])
+        newbuf, back = ChainRulesCore.rrule(remake_buffer, sys, oldbuf, (updated_idx,), vals)
+        @test get_updated(newbuf) == get_updated(remake_buffer(sys, oldbuf, (updated_idx,), vals)) == 7.0
+        _, _, buf′, _, vals′ = back(seed)
+        @test buf′.tunable[updated_idx.idx] == 0.0
+        @test buf′.tunable[retained_idx.idx] == -2.0
+        @test axes(vals′) == axes(vals)
+        @test vals′[0] == 0.0
+        @test vals′[1] == 3.0
+    end
+
+    @testset "Selector array can be reused after the forward call" begin
+        selectors = [updated_idx]
+        _, back = ChainRulesCore.rrule(remake_buffer, sys, oldbuf, selectors, [7.0])
+        selectors[1] = retained_idx
+        _, _, buf′, _, vals′ = back(seed)
+        @test buf′.tunable[updated_idx.idx] == 0.0
+        @test buf′.tunable[retained_idx.idx] == -2.0
+        @test vals′ == [3.0]
+    end
+
+    @testset "Missing replacement has no tangent" begin
+        newbuf, back = ChainRulesCore.rrule(remake_buffer, sys, oldbuf, (updated,), (missing,))
+        @test get_updated(newbuf) == 0.0
+        _, _, buf′, _, vals′ = back(seed)
+        @test buf′.tunable[updated_idx.idx] == 0.0
+        @test buf′.tunable[retained_idx.idx] == -2.0
+        @test vals′ == (NoTangent(),)
+    end
+
     @testset "Static flat seed with $storage primal buffer" for (storage, p_constructor) in (
             ("vector", identity), ("static", x -> ModelingToolkitBase.SVector{length(x)}(x)),
         )
@@ -205,6 +291,7 @@ end
         static_seed = ModelingToolkitBase.SVector(seed...)
         newbuf, back = ChainRulesCore.rrule(remake_buffer, sys, buf, indices, replacements)
         @test get_updated(newbuf) == 7.0
+        @test newbuf == remake_buffer(sys, buf, indices, replacements)
         _, _, buf′, _, vals′ = back(static_seed)
         @test buf′.tunable isa typeof(buf.tunable)
         @test buf′.tunable[updated_idx.idx] == 0.0
@@ -212,6 +299,78 @@ end
         @test vals′[1] == 3.0
         @test vals′[2] isa ChainRulesCore.ZeroTangent
         @test buf == before
+
+        _, back = ChainRulesCore.rrule(remake_buffer, sys, buf, (updated_idx,), (7.0,))
+        structured_seed = ChainRulesCore.Tangent{typeof(buf)}(; tunable = static_seed)
+        _, _, buf′, _, vals′ = back(structured_seed)
+        @test buf′.tunable isa typeof(buf.tunable)
+        @test buf′.tunable[updated_idx.idx] == 0.0
+        @test buf′.tunable[retained_idx.idx] == -2.0
+        @test vals′ == (3.0,)
+    end
+end
+
+@testset "Overlapping matrix and scalar tunable selectors" begin
+    @parameters matrix[1:2, 1:2] untouched
+    @named sys = System(Equation[], t, [], [matrix, untouched])
+    sys = complete(sys)
+    oldbuf = MTKParameters(sys, [matrix => zeros(2, 2), untouched => 2.0])
+    matrix_idx = parameter_index(sys, matrix)
+    element_idx = parameter_index(sys, matrix[2, 1])
+    untouched_idx = parameter_index(sys, untouched)
+    matrix_seed = [3.0 -2.0; 5.0 7.0]
+    seed = zeros(length(oldbuf.tunable))
+    seed[matrix_idx.idx] = matrix_seed
+    seed[untouched_idx.idx] = 11.0
+    expected_old = copy(seed)
+    expected_old[matrix_idx.idx] .= 0.0
+    matrix_val = [1.0 2.0; 3.0 4.0]
+    for (selectors, vals, expected_matrix, expected_gradients) in (
+            ((matrix_idx, element_idx), (matrix_val, 17.0), [1.0 2.0; 17.0 4.0], ([3.0 -2.0; 0.0 7.0], 5.0)),
+            ((element_idx, matrix_idx), (17.0, matrix_val), matrix_val, (0.0, matrix_seed)),
+        )
+        newbuf, back = ChainRulesCore.rrule(remake_buffer, sys, oldbuf, selectors, vals)
+        @test getp(sys, matrix)(newbuf) == expected_matrix
+        for cotangent in (seed, ChainRulesCore.Tangent{typeof(oldbuf)}(; tunable = seed))
+            _, _, buf′, _, vals′ = back(cotangent)
+            @test buf′.tunable == expected_old
+            @test vals′ == expected_gradients
+        end
+    end
+end
+
+@testset "Symbolic array with only one registered element" begin
+    @parameters array[1:2] retained
+    @named sys = System(Equation[], t, [], [array, retained])
+    sys = complete(sys)
+    oldbuf = MTKParameters(sys, [array => [2.0, 4.0], retained => 3.0])
+    # Remove the aggregate index so the forward pass resolves each element separately.
+    tunable_indices = ModelingToolkitBase.get_index_cache(sys).tunable_idx
+    for symbolic in (array, array[2])
+        term = ModelingToolkitBase.unwrap(symbolic)
+        delete!(tunable_indices, term)
+        delete!(tunable_indices, ModelingToolkitBase.default_toterm(term))
+    end
+    @test parameter_index(sys, array) === nothing
+    @test parameter_index(sys, array[2]) === nothing
+    element_idx = parameter_index(sys, array[1])
+    retained_idx = parameter_index(sys, retained)
+    seed = zeros(length(oldbuf.tunable))
+    seed[element_idx.idx] = 3.0
+    seed[retained_idx.idx] = 5.0
+    get_element = getp(sys, array[1])
+    for (selectors, vals, expected_value, expected_gradients) in (
+            ((array, element_idx), ([7.0, 11.0], 17.0), 17.0, ([0.0, 0.0], 3.0)),
+            ((array[1], array), (17.0, [7.0, 11.0]), 7.0, (0.0, [3.0, 0.0])),
+        )
+        newbuf, back = ChainRulesCore.rrule(remake_buffer, sys, oldbuf, selectors, vals)
+        @test get_element(newbuf) == get_element(remake_buffer(sys, oldbuf, selectors, vals)) == expected_value
+        for cotangent in (seed, ChainRulesCore.Tangent{typeof(oldbuf)}(; tunable = seed))
+            _, _, buf′, _, vals′ = back(cotangent)
+            @test buf′.tunable[element_idx.idx] == 0.0
+            @test buf′.tunable[retained_idx.idx] == 5.0
+            @test vals′ == expected_gradients
+        end
     end
 end
 
