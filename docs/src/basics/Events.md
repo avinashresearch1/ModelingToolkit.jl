@@ -568,8 +568,8 @@ the original ODE solution with discrete saving enabled. A slice or a solution
 without valid save positions raises `ArgumentError` at those times. Use full-state
 saves and solver-managed discrete saves for saved-index replay. A manual save
 inside the affect can raise `ArgumentError` if it leaves the phase ambiguous.
-Replay of event-modified parameters also requires a split system to record the
-clock history.
+Replay of event-modified parameters requires a recorded clock for each observed
+dependency.
 If both affect signatures apply, the four-argument method takes precedence.
 
 Accordingly, we can now interpret the `ImperativeAffect` definitions to mean that when `temp = furnace_off_threshold` we

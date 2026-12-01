@@ -2695,36 +2695,69 @@ end
     @test last(observations) == (; x = 2.0, p = 2.0)
 end
 
-@testset "unsplit replay rejects event-modified parameters without history" begin
+@testset "replay rejects event-modified parameters without recorded clocks" begin
     @variables x(t) = 1.0 [irreducible = true]
-    @discretes p(t) = 1.0
-    update = ModelingToolkitBase.ImperativeAffect(modified = (; p)) do m, o, ctx, integ
-        return (; p = 2.0)
-    end
-    observations = Any[]
-    reader = ModelingToolkitBase.ImperativeAffect(observed = (; p)) do m, o, ctx, integ, observed_at
-        sol = SciMLBase.get_sol(integ)
-        push!(
-            observations, try
-                observed_at(sol, firstindex(sol.t))
-            catch err
-                err
+    @discretes p(t) array_p(t)[1:2]
+    @parameters unclocked
+
+    function solve_with_observer(parameter, observation, initial_value, new_value; split)
+        update = ModelingToolkitBase.ImperativeAffect(modified = (; parameter)) do m, o, ctx, integ
+            return (; parameter = new_value)
+        end
+        observations = Any[]
+        reader = ModelingToolkitBase.ImperativeAffect(
+            observed = (; observation), skip_checks = parameter isa AbstractArray
+        ) do m, o, ctx, integ, observed_at
+            sol = SciMLBase.get_sol(integ)
+            for i in findall(==(0.02), sol.t)
+                push!(
+                    observations, try
+                        observed_at(sol, i).observation
+                    catch err
+                        err
+                    end
+                )
             end
+            return (;)
+        end
+        @named original = System(
+            [D(x) ~ observation], t, [x], [parameter];
+            discrete_events = [
+                SymbolicDiscreteCallback([0.02], update; reinitializealg = SciMLBase.NoInit()),
+                SymbolicDiscreteCallback([0.03], reader; reinitializealg = SciMLBase.NoInit()),
+            ]
         )
-        return (;)
+        tspan = (0.0, 0.04)
+        if split
+            sys = mtkcompile(original)
+            prob = ODEProblem(sys, [x => 1.0, parameter => initial_value], tspan)
+        else
+            sys = complete(original; split = false, add_initial_parameters = false)
+            u0 = [1.0]
+            p0 = [copy(initial_value)]
+            f = ODEFunction{true}(sys; u0, p = p0, t = first(tspan))
+            options = ModelingToolkitBase.process_kwargs(sys, ODEProblem; tspan)
+            prob = ODEProblem(f, u0, tspan, p0; options...)
+        end
+        sol = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+        return sol, getp(sys, parameter)(sol), observations
     end
-    @named unsplit = System(
-        [D(x) ~ p], t, [x], [p];
-        discrete_events = [
-            SymbolicDiscreteCallback([0.02], update; reinitializealg = SciMLBase.NoInit()),
-            SymbolicDiscreteCallback([0.03], reader; reinitializealg = SciMLBase.NoInit()),
-        ]
-    )
-    sys = mtkcompile(unsplit; split = false)
-    sol = solve(ODEProblem(sys, [], (0.0, 0.04)), Tsit5(); dt = 0.01, adaptive = false)
+
+    for (parameter, observation, initial_value, new_value, split) in (
+            (p, p, 1.0, 2.0, false), (array_p, array_p[1], [1.0, 3.0], [2.0, 3.0], false),
+            (unclocked, unclocked, 1.0, 2.0, true),
+        )
+        sol, final_value, replay = solve_with_observer(parameter, observation, initial_value, new_value; split)
+        @test SciMLBase.successful_retcode(sol)
+        @test final_value == new_value
+        @test length(replay) == 2
+        @test all(value -> value isa ArgumentError, replay)
+    end
+
+    sol, clock_values, replay = solve_with_observer(array_p, array_p[1], [1.0, 3.0], [2.0, 3.0]; split = true)
     @test SciMLBase.successful_retcode(sol)
-    @test getp(sys, p)(sol) == 2.0
-    @test only(observations) isa ArgumentError
+    @test clock_values == [[1.0, 3.0], [2.0, 3.0]]
+    @test replay == [1.0, 2.0]
 end
 
 @testset "`reinitializealg` takes part in the hash of an event" begin

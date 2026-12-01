@@ -477,12 +477,15 @@ function discrete_timeseries_indexes(sys, exprs)
 end
 
 function observation_discrete_partitions(sys, exprs)
-    is_split(sys) && return discrete_timeseries_indexes(sys, exprs)
+    isempty(exprs) && return ()
     discretes = get_all_discretes(sys)
     isempty(discretes) && return ()
     variables = Set{SymbolicT}()
     SU.search_variables!(variables, exprs; is_atomic = OperatorIsAtomic{SU.Operator}())
-    return any(in(discretes), variables) ? nothing : ()
+    unrecorded = any(variables) do sym
+        return contains_possibly_indexed_element(discretes, sym) && !is_timeseries_parameter(sys, sym)
+    end
+    return unrecorded ? nothing : discrete_timeseries_indexes(sys, exprs)
 end
 
 function compile_hook_free_setter(sys, sym)
